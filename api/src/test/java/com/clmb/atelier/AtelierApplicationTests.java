@@ -61,6 +61,13 @@ class AtelierApplicationTests {
     @Value("${atelier.jwt.secret}") String signingSecret;
 
     @Test
+    void healthCheckDoesNotRequireAuthentication() throws Exception {
+        mvc.perform(get("/health"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("UP"));
+    }
+
+    @Test
     void listsActiveRoutesAtTheRequestedGymWithScopedAccess() throws Exception {
         UUID owner = UUID.randomUUID();
         UUID employee = UUID.randomUUID();
