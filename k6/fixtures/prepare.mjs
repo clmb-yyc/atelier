@@ -86,8 +86,24 @@ function session({ username, password }) {
   };
 }
 
+// Report the first and last item, then update at least every 10 items or after a slow batch.
+function countProgress(log, description, total) {
+  let lastReport = performance.now();
+
+  return completed => {
+    const now = performance.now();
+
+    if (completed === 1 || completed === total || completed % 10 === 0 || now - lastReport >= 5000) {
+      log(`${description} ${completed}/${total}.`);
+      lastReport = now;
+    }
+  };
+}
+
 // Build one gym's staff, members, pass pools, and climbing data in dependency order.
-async function prepareGym(organizationId, admin, token, label) {
+async function prepareGym(organizationId, admin, token, label, log) {
+  log('Creating gym.');
+
   const organizationPath = `/api/organizations/${organizationId}`;
   const gymDetails = {
     name: `${prefix}-${label}`,
@@ -103,13 +119,18 @@ async function prepareGym(organizationId, admin, token, label) {
   const path = `/api/gyms/${id}`;
 
   // The org admin grants access before staff can issue passes or configure grading.
+  log(`Creating and assigning ${staffPerGym} staff account(s).`);
+  const staffProgress = countProgress(log, 'Staff accounts ready', staffPerGym);
   const staff = [];
 
   for (let index = 0; index < staffPerGym; index++) {
     const account = await signup(`${label}-staff-${index}`);
     await request('PUT', `${path}/staff/${account.id}`, 201, undefined, token);
     staff.push(account);
+    staffProgress(staff.length);
   }
+
+  log('Creating day-pass, 10-visit, and one-visit products.');
 
   const staffToken = session(staff[0]);
   const passPath = `${organizationPath}/passes`;
@@ -129,6 +150,8 @@ async function prepareGym(organizationId, admin, token, label) {
     return pass.id;
   };
 
+  log(`Creating ${membersPerGym} members and issuing their passes.`);
+  const memberProgress = countProgress(log, 'Members with passes ready', membersPerGym);
   const members = [];
   const unlimited = [];
   const limited = [];
@@ -142,12 +165,16 @@ async function prepareGym(organizationId, admin, token, label) {
     if (index < limitedPerGym) {
       limited.push(await issue(visit.id, member.id));
     }
+
+    memberProgress(members.length);
   }
 
   // Reserve a separate single-visit pass for the concurrent double-scan journey.
+  log('Issuing the final-visit pass for the double-scan journey.');
   const lastVisitPassId = await issue(last.id, members[0].id);
 
   // Create and select a grading system before adding routes that refer to its grade.
+  log('Setting up the grading system and climbing wall.');
   const gradingSystemsPath = `${path}/grading-systems`;
   const gradingSystem = { name: `${label} Boulder Grades` };
   const system = await request('POST', gradingSystemsPath, 201, gradingSystem, staffToken);
@@ -162,6 +189,9 @@ async function prepareGym(organizationId, admin, token, label) {
   const wall = await request('POST', `${path}/walls`, 201, wallDetails, token);
   const routesPath = `${path}/walls/${wall.id}/routes`;
 
+  log(`Creating ${routesPerGym} climbing route(s).`);
+  const routeProgress = countProgress(log, 'Routes ready', routesPerGym);
+
   for (let index = 0; index < routesPerGym; index++) {
     await request('POST', routesPath, 201, {
       name: `Boulder ${index + 1}`,
@@ -170,7 +200,10 @@ async function prepareGym(organizationId, admin, token, label) {
       setterId: admin.id,
       holdColour: 'Blue',
     }, token);
+    routeProgress(index + 1);
   }
+
+  log('Gym fixtures ready.');
 
   return {
     id,
@@ -186,22 +219,33 @@ async function prepareGym(organizationId, admin, token, label) {
 }
 
 // Run prep sequentially outside k6 so fixture writes stay outside the benchmark.
+const startedAt = performance.now();
+
 try {
   console.log(`Preparing disposable fixture set ${prefix}.`);
+  console.log(`Planned setup: ${orgCount} organization(s), ${gymsPerOrg} gym(s) per organization, `
+    + `${staffPerGym} staff and ${membersPerGym} members per gym.`);
+
   const gyms = [];
 
   for (let org = 0; org < orgCount; org++) {
+    const orgProgress = `Organization ${org + 1}/${orgCount}`;
+    console.log(`[${orgProgress}] Creating the admin account and organization.`);
+
     const admin = await signup(`org-${org}-admin`);
     const token = session(admin);
     const organization = { name: `${prefix}-org-${org}` };
     const { id } = await request('POST', '/api/organizations', 201, organization, token);
 
     for (let gym = 0; gym < gymsPerOrg; gym++) {
-      gyms.push(await prepareGym(id, admin, token, `o${org}-g${gym}`));
+      const logGym = message => console.log(`  [${orgProgress}, gym ${gym + 1}/${gymsPerOrg}] ${message}`);
+      gyms.push(await prepareGym(id, admin, token, `o${org}-g${gym}`, logGym));
     }
   }
 
   // Only publish a fixture file once every gym is ready. It contains credentials and IDs.
+  console.log(`All ${gyms.length} gym(s) ready. Writing the local fixture file.`);
+
   await mkdir(fixtureDir, { recursive: true, mode: 0o700 });
   const filename = `fixtures-${prefix}.json`;
   const fixture = { baseUrl, prefix, expiresAt, gyms };
@@ -211,6 +255,8 @@ try {
     mode: 0o600,
   });
 
+  const seconds = ((performance.now() - startedAt) / 1000).toFixed(1);
+  console.log(`Fixture prep finished in ${seconds}s.`);
   console.log(`Fixture file ready at .local/${filename}.`);
 } catch (error) {
   console.error(
