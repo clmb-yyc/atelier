@@ -92,3 +92,24 @@ Send an access token from Auth as `Authorization: Bearer <token>` on every reque
 | `403 Forbidden` | The caller lacks the required gym or organization permission, or the pass is restricted to another gym in the same organization. |
 | `404 Not Found` | A resource is missing or unavailable in the requested scope, such as a wall in another gym or a pass issued by another organization. |
 | `409 Conflict` | Pass issuance is blocked or needs review, or a check-in uses a revoked, expired, not-yet-active, or exhausted pass. |
+
+## Benchmark metrics
+
+Set `ATELIER_METRICS_LOGGING_ENABLED=true` on the Atelier container to emit an `atelier_metrics` JSON payload through the existing application logger every five seconds. It is off by default. In CloudWatch, filter the Atelier task log stream for `"event":"atelier_metrics"`. Actuator HTTP endpoints are disabled.
+
+| Field | Measurements |
+| --- | --- |
+| `hikari` | Active, idle, maximum, and pending connections per pool, plus successful acquisition and connection hold times. |
+| `tomcat` | Busy, current, and maximum worker threads per connector. |
+| `gcPause` | JVM garbage collection pause durations. |
+| `http` | Request latency by method and route template, including `GET /health`. Status codes are combined per route. |
+| `sql` | Hibernate JDBC statement and batch execution counts and durations by method and route template. One batch execution counts as one event. |
+
+Thread and connection counts are point-in-time readings. Each timer reports the interval's count, total milliseconds, and mean milliseconds. SQL timings measure execution as seen by the driver, including database execution, network waits, and lock waits during the call. Pool checkout and transaction commit are outside that timer. SQL text, bind values, and resource IDs are excluded.
+
+### Interpreting a load run
+
+- Compare snapshots with k6 and the ALB target health timeline. `GET /health` uses the same Tomcat workers as API traffic and makes no database calls. If busy workers approach their maximum and health responses slow down or stop, check whether Hikari has pending borrowers or long connection holds. A request waiting for a Tomcat worker can time out before MVC records a duration.
+- Check-in holds a user-pass row lock through the visit validation and insert. Visit-limited passes also count prior check-ins. Pass issuance takes an organization row lock, then a pass row lock, checks overlapping passes, and inserts the new pass in one transaction. Compare writes concentrated on the same pass or organization with writes spread across different ones.
+- Gym-scoped requests typically read the gym and organization and check role membership before accessing the requested data. These are candidates for reducing round trips if the SQL counts confirm they matter. Route listing already fetches wall and grade data in a single projection query. Pass issuance also queries overlap history, so compare statement timings as fixture data grows.
+- Compare the driver-side SQL timings from the Calgary task with PostgreSQL execution and lock-wait data from Neon in Oregon for the same workload. Client-side time above server-side execution can include network transit, driver overhead, and waits. A warmed `SELECT 1` over an existing connection from an already available Calgary diagnostic session can establish a baseline round trip. No Calgary-to-Oregon round-trip measurement is included in the local tests.
