@@ -1,34 +1,37 @@
 # clmb gym-management benchmarks
 
-Run the suite from your workstation against the Calgary ALB. Use Node.js 22 or later for fixture prep and a current k6 install for the benchmarks. The machine running these commands must be on the ALB's IP allowlist. The current listener uses HTTP, so use only the disposable credentials generated for this suite.
+Run the suite from your workstation against the Calgary ALB. Use Node.js 22 or later for the launcher and a current k6 install for the benchmarks. The machine running these commands must be on the ALB's IP allowlist. The current listener uses HTTP, so use only the disposable credentials generated for this suite.
 
-## Prepare fixtures
+## Configure and prepare fixtures
 
-Run these commands from the Atelier repo root in PowerShell. Substitute your own URL and use the exact fixture filename printed by prep.
+From the Atelier repo root in PowerShell, copy the example config.
 
 ```powershell
 Set-Location .\k6
-$env:BASE_URL = 'http://your-allowlisted-alb'
-$env:CONFIRM_TARGET = $env:BASE_URL
-node .\fixtures\prepare.mjs
-$env:FIXTURES = '.local/fixtures-k6-<id>.json'
+Copy-Item .env.example .env
+```
+
+In `.env`, set `BASE_URL` and `CONFIRM_TARGET` to the same ALB origin, without a trailing slash. Then run `node .\cli.mjs prepare` and copy the fixture path it prints into `FIXTURES` in `.env`. The local file is Git-ignored. You can select another config with `--env-file <path>`. Flags override shell environment variables, which override the file.
+
+You can also provide the target entirely through flags.
+
+```powershell
+node .\cli.mjs prepare --base-url http://your-allowlisted-alb --confirm-target http://your-allowlisted-alb
 ```
 
 Prep uses Auth signup and the Atelier APIs to create a fresh fixture set. It creates organizations, gyms, admins, staff, members, pass products, issued passes, and route/grading data. No database credentials are required. Prep is sequential and does its work before k6 starts measuring. A failed prep can leave partial data under the prefix it prints. Successful fixture files contain disposable credentials and IDs but no JWTs. Keep them private. `.local/` is Git-ignored.
 
-Prep defaults to 4 organizations, 2 gyms per organization, 4 staff and 40 members per gym, 8 ten-visit passes per gym, and 12 routes per gym. Set `ORGS`, `GYMS_PER_ORG`, `STAFF_PER_GYM`, `MEMBERS_PER_GYM`, `LIMITED_PASSES_PER_GYM`, and `ROUTES_PER_GYM` before prep to change those counts. The members also get unlimited-visit day passes. Pass fixtures expire seven days after prep begins.
+Prep defaults to 4 organizations, 2 gyms per organization, 4 staff and 40 members per gym, 8 ten-visit passes per gym, and 12 routes per gym. Change those counts in `.env` or with prep flags such as `--orgs 1 --gyms-per-org 1 --members-per-gym 5`. The members also get unlimited-visit day passes. Pass fixtures expire seven days after prep begins.
 
 These commands write to the deployment's current databases. Check-in history, issued passes, and Auth records accumulate, and the API does not provide a complete fixture reset. Keep the fixture prefix with the run notes so the records can be identified later. Fresh fixtures isolate each run's organizations and passes. Use disposable database branches for fully repeatable database baselines if the deployment is later configured for them.
 
 ## Choose a journey and profile
 
 ```powershell
-$env:JOURNEY = 'mixed'
-$env:PROFILE = 'smoke'
-$env:K6_WEB_DASHBOARD = 'true'
-$env:K6_WEB_DASHBOARD_EXPORT = '.local/mixed-smoke.html'
-k6 run --summary-export .local/mixed-smoke.json .\run.js
+node .\cli.mjs run --journey mixed --profile smoke --html-report .local/mixed-smoke.html --summary-export .local/mixed-smoke.json
 ```
+
+The command uses the target and fixtures in `.env`. Supply `--base-url`, `--confirm-target`, and `--fixtures` for a flags-only run. With those settings in the file, `node .\cli.mjs run` uses the configured journey and profile. Run `node .\cli.mjs --help` for the full flag list. Direct `k6 run` still works with shell environment variables.
 
 Open `http://localhost:5665` while the run is active. Pick a unique report filename per run. Very short smoke runs can finish before the dashboard has enough samples to plot charts. The terminal and JSON summary still contain the checks and counts. Close the live dashboard tab when finished so k6 can exit.
 
@@ -43,7 +46,7 @@ Open `http://localhost:5665` while the run is active. Pick a unique report filen
 | `onboard-staff` | Sign up a new account, grant gym staff or org admin access as an existing admin, then use the new credentials to list routes. |
 | `double-scan` | Use two authenticated callers to scan the same final-visit pass concurrently. Expect one `201` and one `409`. Smoke only. Use a fresh fixture set each time this journey runs. |
 
-Run smoke once per journey to validate the fixture and API contract. For a single-gym rush, set `JOURNEY=check-in` and `GYM_SCOPE=one-gym`. To compare issuance at the same VU count, run `issue-pass` with `GYM_SCOPE=one-org` and then `GYM_SCOPE=all` using comparable fresh fixtures. The default `GYM_SCOPE=all` distributes VUs across gyms. This comparison isolates a plausible source of queuing because issuance holds an organization row lock.
+Run smoke once per journey to validate the fixture and API contract. For a single-gym rush, use `--journey check-in --gym-scope one-gym`. To compare issuance at the same VU count, run `issue-pass` with `--gym-scope one-org` and then `--gym-scope all` using comparable fresh fixtures. The default `all` distributes VUs across gyms. This comparison isolates a plausible source of queuing because issuance holds an organization row lock.
 
 | `PROFILE` | Shape |
 | --- | --- |
@@ -52,7 +55,11 @@ Run smoke once per journey to validate the fixture and API contract. For a singl
 | `stress` | Four one-minute ramps through 25%, 50%, 75%, and 100% of the selected peak, then a hold and ramp-down. |
 | `soak` | Ramp up, hold for at least 60 minutes, and ramp down. Defaults to 5,342 VUs. |
 
-Use separate load runs at **10, 50, 100, 250, 500, 1,000, 2,500, and 5,342 VUs**. Review each run before increasing the peak. Set `VUS` explicitly for each stage. Stress, soak, and any run over 100 VUs require `ALLOW_HIGH_LOAD=yes`. Set `HOLD_MINUTES` for a longer plateau. The profile caps concurrency at 5,342 VUs. VUs wait a random 2–8 seconds between journeys by default. Tune this with `THINK_MIN_SECONDS` and `THINK_MAX_SECONDS`.
+Use separate load runs at **10, 50, 100, 250, 500, 1,000, 2,500, and 5,342 VUs**. Review each run before increasing the peak. Set `--vus` explicitly for each stage. Stress, soak, and any run over 100 VUs require `--allow-high-load` or `ALLOW_HIGH_LOAD=yes`. Use `--hold-minutes` for a longer plateau. The profile caps concurrency at 5,342 VUs. VUs wait a random 2–8 seconds between journeys by default. Tune this with `--think-min-seconds` and `--think-max-seconds`.
+
+```powershell
+node .\cli.mjs run --journey check-in --profile load --vus 10 --gym-scope one-gym --dashboard
+```
 
 At higher loads, fixture staff accounts and member passes are reused unless you increase the fixture pools. Watch for unintended contention on those records. Estimate the expected scans before sizing the pool and use fresh fixtures when comparing runs. A VU is an active script session. Use measured requests and completed journeys per second to describe how much work those sessions actually generated.
 
