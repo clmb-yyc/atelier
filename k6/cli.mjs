@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, parseEnv } from 'node:util';
+import { preauthenticate } from './fixtures/preauthenticate.mjs';
 
 const suiteDir = new URL('./', import.meta.url);
 const commonFlags = {
@@ -48,9 +49,9 @@ async function readSettings(path, keys) {
 // List the available options without loading config or starting a child process.
 function printHelp() {
   console.log(
-    `Usage: node cli.mjs <prepare|run> [options]
+    `Usage: node cli.mjs <prepare|run|run-atelier> [options]
 
-Both commands:
+All commands:
   --env-file PATH        Defaults to atelier/k6/.env if present
   --base-url URL         Target deployment origin
   --confirm-target URL   Exact origin authorized to receive writes
@@ -59,10 +60,12 @@ Prepare:
   --orgs N --gyms-per-org N --staff-per-gym N --members-per-gym N
   --limited-passes-per-gym N --routes-per-gym N
 
-Run:
+Run or run-atelier:
   --fixtures PATH --journey NAME --profile NAME --vus N --hold-minutes N
   --gym-scope all|one-org|one-gym --think-min-seconds N --think-max-seconds N
   --allow-high-load --dashboard --html-report PATH --summary-export PATH --out SPEC
+
+run-atelier signs in before starting k6 and measures Atelier operations only.
 
 Flags override shell environment variables, which override the .env file.`,
   );
@@ -75,11 +78,12 @@ async function main([command, ...args]) {
     return;
   }
 
-  if (command !== 'prepare' && command !== 'run') {
-    throw new Error('Choose prepare or run. Use --help to see the options.');
+  if (!['prepare', 'run', 'run-atelier'].includes(command)) {
+    throw new Error('Choose prepare, run, or run-atelier. Use --help to see the options.');
   }
 
-  const isRun = command === 'run';
+  const atelierOnly = command === 'run-atelier';
+  const isRun = command !== 'prepare';
   const flags = { ...commonFlags, ...(isRun ? runFlags : prepareFlags) };
   const options = Object.fromEntries(
     [...Object.keys(flags), 'env-file'].map(flag => [flag, { type: 'string' }]),
@@ -126,8 +130,17 @@ async function main([command, ...args]) {
     if (values.dashboard || values['html-report'] !== undefined) {
       env.K6_WEB_DASHBOARD = 'true';
     }
-    if (values['summary-export'] !== undefined) {
-      childArgs.push('--summary-export', values['summary-export']);
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const isolatedSummary = atelierOnly ? `.local/atelier-only-${timestamp}.json` : undefined;
+    if (atelierOnly && values['html-report'] === undefined && env.K6_WEB_DASHBOARD_EXPORT) {
+      env.K6_WEB_DASHBOARD_EXPORT = `.local/atelier-only-${timestamp}.html`;
+    }
+    const summary = values['summary-export'] ?? isolatedSummary;
+    if (summary !== undefined) {
+      childArgs.push('--summary-export', summary);
+      if (atelierOnly) {
+        console.log(`Atelier-only summary will be written to ${summary}.`);
+      }
     }
     if (values.out !== undefined) {
       childArgs.push('--out', values.out);
@@ -135,20 +148,35 @@ async function main([command, ...args]) {
     childArgs.push('run.js');
   }
 
-  const executable = isRun ? 'k6' : process.execPath;
-  const child = spawn(executable, childArgs, {
-    cwd: fileURLToPath(suiteDir),
-    env,
-    stdio: 'inherit',
-  });
+  env.BENCHMARK_SUITE = atelierOnly ? 'atelier-only' : 'mixed';
+  let tokenFile;
+  try {
+    if (atelierOnly) {
+      tokenFile = await preauthenticate(env);
+      env.FIXTURES = tokenFile;
+    }
 
-  child.on('error', error => {
-    console.error(isRun && error.code === 'ENOENT' ? 'k6 was not found on PATH.' : error.message);
-    process.exitCode = 1;
-  });
-  child.on('exit', code => {
+    const executable = isRun ? 'k6' : process.execPath;
+    const child = spawn(executable, childArgs, {
+      cwd: fileURLToPath(suiteDir),
+      env,
+      stdio: 'inherit',
+    });
+    const code = await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
     process.exitCode = code ?? 1;
-  });
+  } catch (error) {
+    if (isRun && error.code === 'ENOENT' && error.syscall?.startsWith('spawn')) {
+      throw new Error('k6 was not found on PATH.');
+    }
+    throw error;
+  } finally {
+    if (tokenFile) {
+      await rm(new URL(tokenFile, suiteDir), { force: true });
+    }
+  }
 }
 
 try {

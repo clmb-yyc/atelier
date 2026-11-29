@@ -121,3 +121,20 @@ At higher loads, fixture staff accounts and member passes are reused unless you 
 - **Provisional gates.** Smoke requires all scheduled journeys to pass. Larger runs gate plateau request and journey failures under 1%, with p95 below 500 ms for check-in and 1 second for login and pass issuance when those operations are sampled. A sustained high journey failure rate can abort the run. Review per-operation sample counts with the results. For a deeper breakdown, optionally add `--out json=.local/points.json.gz` and filter by `phase`, `journey`, and `operation`. Raw datapoints can be large, so check generator headroom before using this output at scale.
 - **Services and generator.** Open CloudWatch in `ca-west-1` for the same UTC window. Compare ECS CPU, memory, running task counts and any restarts for Auth and Atelier. In each ALB target group, compare request volume, `TargetResponseTime`, and target 5xx counts, and check ALB-generated 5xx separately. Compare both Neon databases' connection and query metrics where available. Monitor local CPU, RAM, and networking. A saturated generator invalidates the capacity conclusion.
 - **Capacity and cost.** A qualifying run needs a full hour at 5,342 VUs with the documented workload, passing gates and measured throughput, and Fargate compute at or below **$0.33 CAD/hour**. Record the actual task count, vCPU, RAM, platform, and task time per service. Apply Calgary's Fargate rates and a dated CAD conversion if needed. Report ALB, Neon, CloudWatch, and applicable networking charges separately as part of total infrastructure cost. Passing a shorter stage does not establish the one-hour result.
+
+## Benchmark Atelier independently
+
+Use `run-atelier` with the same `BASE_URL`, `CONFIRM_TARGET`, and disposable `FIXTURES` settings as the mixed workload. The launcher logs in once per fixture account **before starting k6**. During the benchmark, the VUs reuse those access JWTs for every request. Atelier validates the HS256 signature, issuer, and expiry locally. Signups, logins, and refresh calls are excluded from the measured workload.
+
+```powershell
+node .\cli.mjs run-atelier --journey mixed --profile smoke
+node .\cli.mjs run-atelier --journey mixed --profile load --vus 10 --hold-minutes 10
+node .\cli.mjs run-atelier --journey mixed --profile stress --vus 100 --allow-high-load
+node .\cli.mjs run-atelier --journey mixed --profile soak --vus 100 --hold-minutes 60 --allow-high-load
+```
+
+For the isolated mixed journey, the starting weights are 72% check-ins, 11% pass issuance, 6% walk-ins, 8% pass reads, and 3% route or grading reads. The suite uses the same gym scopes and think-time settings. Start with the existing task sizing and replica counts.
+
+**JWT lifetime.** Auth's normal 15-minute access tokens cover short runs if prep finishes in time. For a one-hour run, temporarily set `AUTH_ACCESS_TOKEN_TTL=2h` on the restricted benchmark **Auth container** and start a new Auth task with that setting. The launcher checks the earliest actual JWT expiry against the full profile, including ramp-up, ramp-down, graceful stop, and a one-minute margin. k6 checks it again before starting its VUs. Restore the normal TTL after the benchmark. Tokens already issued retain their original expiry. The launcher removes the temporary JWT file after k6 exits. After a forced shutdown, check the Git-ignored `.local/` folder for leftover `atelier-tokens-*.json` files.
+
+Each run saves an `.local/atelier-only-*.json` summary by default. Use the plateau request and successful journey counts divided by the hold duration for throughput. Compare p50 (`med`), p95, p99, HTTP and journey failures, and the VU count on the k6 dashboard. Use an Atelier-specific name with `--html-report` if you want a saved dashboard. Label these results **Atelier-only** in comparisons. The numbers cover Atelier and its dependencies under the isolated workload.

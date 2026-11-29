@@ -2,6 +2,7 @@ import { sleep } from 'k6';
 import { SharedArray } from 'k6/data';
 import exec from 'k6/execution';
 import { Counter, Rate } from 'k6/metrics';
+import { gymIndexesForScope, verifyAtelierJourney, verifyTokenLifetime } from './atelier-config.js';
 import { integer, targetUrl, verifyConfirmation } from './config.js';
 import { journeys } from './journeys.js';
 import { loadProfile } from './profiles.js';
@@ -9,13 +10,21 @@ import { loadProfile } from './profiles.js';
 // Validate all run settings before k6 allocates VUs or sends requests.
 const baseUrl = targetUrl(__ENV.BASE_URL);
 verifyConfirmation(__ENV, baseUrl);
+const suite = __ENV.BENCHMARK_SUITE || 'mixed';
+if (!['mixed', 'atelier-only'].includes(suite)) {
+  throw new Error('BENCHMARK_SUITE must be mixed or atelier-only.');
+}
+const atelierOnly = suite === 'atelier-only';
 
 const journey = __ENV.JOURNEY || 'mixed';
 
 if (journey !== 'mixed' && !Object.prototype.hasOwnProperty.call(journeys, journey)) {
   throw new Error(`JOURNEY must be mixed or one of: ${Object.keys(journeys).join(', ')}.`);
 }
-const profile = loadProfile(__ENV, journey);
+if (atelierOnly) {
+  verifyAtelierJourney(journey);
+}
+const profile = loadProfile(__ENV, journey, atelierOnly);
 const selection = __ENV.GYM_SCOPE || 'all';
 
 if (!['all', 'one-gym', 'one-org'].includes(selection)) {
@@ -32,13 +41,17 @@ const thinkMax = integer(
 
 const fixturePath = __ENV.FIXTURES || '';
 
-if (!/^\.local\/fixtures-k6-[a-f0-9]{12}\.json$/.test(fixturePath)) {
-  throw new Error('Set FIXTURES to the .local/fixtures-k6-<id>.json path printed by fixture prep.');
+const fixturePattern = atelierOnly
+  ? /^\.local\/atelier-tokens-k6-[a-f0-9]{12}-[a-f0-9]{12}\.json$/
+  : /^\.local\/fixtures-k6-[a-f0-9]{12}\.json$/;
+if (!fixturePattern.test(fixturePath)) {
+  throw new Error(atelierOnly ? 'Start the Atelier-only benchmark with cli.mjs run-atelier.'
+    : 'Set FIXTURES to the .local/fixtures-k6-<id>.json path printed by fixture prep.');
 }
 
 // Share fixtures across VUs. The first item holds run metadata, followed by one item per gym.
 const fixtures = new SharedArray('clmb gym fixtures', () => {
-  const { baseUrl: preparedUrl, prefix, expiresAt, gyms } = JSON.parse(open(fixturePath));
+  const { baseUrl: preparedUrl, prefix, expiresAt, gyms, tokenExpiresAt } = JSON.parse(open(fixturePath));
 
   if (preparedUrl !== baseUrl) {
     throw new Error('Fixture target does not match BASE_URL.');
@@ -47,25 +60,15 @@ const fixtures = new SharedArray('clmb gym fixtures', () => {
   if (!/^k6-[a-f0-9]{12}$/.test(prefix) || !Array.isArray(gyms) || !gyms.length) {
     throw new Error('Fixture file is missing the generated run prefix or gyms.');
   }
-  const runMs = profile.profile === 'smoke'
-    ? 180000
-    : profile.rampMs + profile.holdMs + 80000;
-
-  if (!(Date.parse(expiresAt) > Date.now() + runMs)) {
+  if (!(Date.parse(expiresAt) > Date.now() + profile.runMs)) {
     throw new Error('Fixture passes will expire before the run finishes. Prepare a new set.');
   }
   // Narrow the same fixture set to one gym or one organization for contention comparisons.
-  const gymIndexes = gyms.map((_, index) => index);
-  const selectedIndexes = selection === 'one-gym'
-    ? [0]
-    : gymIndexes.filter(index =>
-      selection === 'all' || gyms[index].organizationId === gyms[0].organizationId,
-    );
-
-  return [{ prefix, selectedIndexes }, ...gyms];
+  const selectedIndexes = gymIndexesForScope(gyms, selection);
+  return [{ prefix, selectedIndexes, tokenExpiresAt }, ...gyms];
 });
 
-const { prefix, selectedIndexes } = fixtures[0];
+const { prefix, selectedIndexes, tokenExpiresAt } = fixtures[0];
 
 // Track end-to-end actions separately from individual HTTP requests. A walk-in uses both endpoints.
 const attempted = new Counter('journeys_started');
@@ -87,6 +90,9 @@ const thresholds = {
   [`http_req_failed${scope}`]: [plateauErrorLimit],
   [`journey_failed${scope}`]: [plateauErrorLimit],
 };
+if (atelierOnly) {
+  thresholds[`http_req_duration${scope}`] = ['p(95)>=0'];
+}
 const operations = {
   mixed: [
     'check_in',
@@ -106,7 +112,8 @@ const operations = {
   'double-scan': ['check_in_last_visit'],
 };
 
-for (const op of ['login', 'refresh', ...(operations[journey] || [])]) {
+const authOperations = atelierOnly ? [] : ['login', 'refresh'];
+for (const op of [...authOperations, ...(operations[journey] || [])]) {
   const limit = profile.profile !== 'smoke' && budgets[op];
 
   // Register the tagged submetric with the summary even when no latency budget is set.
@@ -128,7 +135,10 @@ if (profile.profile === 'smoke') {
 
 // Keep stable operation names in reports and retain response bodies only when a check needs one.
 export const options = {
-  scenarios: { [journey.replaceAll('-', '_')]: profile.scenario },
+  scenarios: {
+    [`${atelierOnly ? 'atelier_only_' : ''}${journey.replaceAll('-', '_')}`]: profile.scenario,
+  },
+  tags: { suite },
   thresholds,
   discardResponseBodies: true,
   systemTags: ['name', 'method', 'status', 'error_code', 'expected_response', 'scenario', 'check'],
@@ -136,7 +146,7 @@ export const options = {
 };
 
 // Smoke explicitly visits each branch. Larger runs use a weighted cycle of 100 journey starts.
-const smokeMix = [
+const allSmokeJourneys = [
   'check-in',
   'issue-pass',
   'walk-in',
@@ -146,12 +156,13 @@ const smokeMix = [
   'operations',
   'operations',
 ];
+const smokeMix = atelierOnly ? allSmokeJourneys.filter(action => action !== 'login') : allSmokeJourneys;
 const mix = [
-  ...Array(65).fill('check-in'),
-  ...Array(10).fill('issue-pass'),
-  ...Array(5).fill('walk-in'),
-  ...Array(10).fill('login'),
-  ...Array(7).fill('pass-reads'),
+  ...Array(atelierOnly ? 72 : 65).fill('check-in'),
+  ...Array(atelierOnly ? 11 : 10).fill('issue-pass'),
+  ...Array(atelierOnly ? 6 : 5).fill('walk-in'),
+  ...Array(atelierOnly ? 0 : 10).fill('login'),
+  ...Array(atelierOnly ? 8 : 7).fill('pass-reads'),
   ...Array(3).fill('operations'),
 ];
 // k6 keeps these values private to each VU. Cache its gym and limit its use of visit-limited passes.
@@ -160,10 +171,14 @@ let usedLimited = false;
 
 // Create an ID shared by the run's VUs so onboarding can generate unique usernames across runs.
 export function setup() {
+  // Recheck after k6 initializes its VUs and before any measured request starts.
+  if (atelierOnly) {
+    verifyTokenLifetime(tokenExpiresAt, profile);
+  }
   const runId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
   console.log(
-    `Run ${runId} | ${profile.profile} | ${journey} | ${profile.vus} peak VUs`
+    `Run ${runId} | ${suite} | ${profile.profile} | ${journey} | ${profile.vus} peak VUs`
       + ` | ${selectedIndexes.length} gym(s) | fixtures ${prefix}`,
   );
 
@@ -215,6 +230,7 @@ export default function (runId) {
 
   const ok = journeys[selected]({
     baseUrl,
+    atelierOnly,
     ...tags,
     sequence,
     gym,

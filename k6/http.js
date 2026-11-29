@@ -29,6 +29,10 @@ export function params(ctx, op, expected, token, needsBody = false) {
 
 // Send one API request and check its status and, when requested, its JSON body.
 export function request(ctx, op, method, path, status, { body, token, validate } = {}) {
+  if (ctx.atelierOnly && (!path.startsWith('/api/') || path.startsWith('/api/auth/'))) {
+    throw new Error('Only Atelier API requests are allowed in the isolated workload.');
+  }
+
   const payload = body === undefined ? null : JSON.stringify(body);
   const requestParams = params(ctx, op, [status], token, Boolean(validate));
   const response = http.request(method, ctx.baseUrl + path, payload, requestParams);
@@ -78,6 +82,13 @@ export function refresh(ctx, { refreshToken }) {
 
 // Reuse each account's session within this VU and refresh shortly before expiry.
 export function tokenFor(ctx, account) {
+  if (ctx.atelierOnly) {
+    if (!account.accessToken) {
+      throw new Error('Missing pre-authenticated JWT for the Atelier journey.');
+    }
+    return account.accessToken;
+  }
+
   const previous = sessions.get(account.id);
 
   if (previous && Date.now() < previous.renewAt) {
