@@ -5,12 +5,16 @@ spring:
     url: "${ATELIER_DB_URL:jdbc:postgresql://localhost:5433/atelier}"
     username: "${ATELIER_DB_USER:postgres}"
     password: "${ATELIER_DB_PASSWORD}"
+    hikari:
+      maximum-pool-size: 20
   jpa:
     open-in-view: false
     hibernate:
       ddl-auto: validate
 server:
   tomcat:
+    threads:
+      max: 250
     mbeanregistry:
       enabled: "${atelier.metrics.logging.enabled}"
 management:
