@@ -1,6 +1,7 @@
 package com.clmb.atelier;
 
 import com.clmb.atelier.passes.PassRepository;
+import com.clmb.atelier.passes.PassService;
 import com.clmb.atelier.passes.UserPassRepository;
 import com.clmb.atelier.passes.entities.Pass;
 import com.clmb.atelier.passes.entities.UserPass;
@@ -12,28 +13,37 @@ import com.clmb.atelier.organizations.OrganizationAdminRepository;
 import com.clmb.atelier.organizations.OrganizationRepository;
 import com.clmb.atelier.organizations.entities.Organization;
 import com.clmb.atelier.organizations.entities.OrganizationAdmin;
+import jakarta.persistence.EntityManagerFactory;
+import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.math.BigDecimal;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -55,6 +65,10 @@ class PassFlowTests {
     @Autowired PassRepository plans;
     @Autowired UserPassRepository passes;
     @Autowired CheckInRepository checkIns;
+    @Autowired PassService passService;
+    @Autowired PlatformTransactionManager transactionManager;
+    @Autowired EntityManagerFactory entityManagerFactory;
+    @Autowired JdbcTemplate jdbc;
 
     private final UUID admin = UUID.randomUUID();
     private final UUID member = UUID.randomUUID();
@@ -211,6 +225,123 @@ class PassFlowTests {
                     .containsExactlyInAnyOrder(201, 409);
         }
         assertThat(passes.findAllByUserIdOrderByExpiresAtDesc(member)).hasSize(1);
+    }
+
+    @Test
+    void anotherDayPassDoesNotConflictWithAnExistingDayPass() throws Exception {
+        UUID firstPlan = createPass("Day pass", "DAY_PASS");
+        UUID secondPlan = createPass("Guest pass", "DAY_PASS");
+        issueUserPass(firstPlan);
+        issueUserPass(secondPlan);
+
+        assertThat(passes.findAllByUserIdOrderByExpiresAtDesc(member)).hasSize(2);
+    }
+
+    @Test
+    void legacyPassesStillBlockIssuance() throws Exception {
+        Instant now = Instant.now();
+        UUID legacyPlan = plans.save(new Pass(organizationId, null, "Legacy", null, null, null,
+                BigDecimal.TEN, "CAD", false)).getId();
+        UUID legacyPass = passes.save(new UserPass(legacyPlan, member, now.minusSeconds(60),
+                now.plusSeconds(3600), now.minusSeconds(60), admin)).getId();
+        UUID dayPass = createPass("Day pass", "DAY_PASS");
+
+        postJson(passPath + "/" + dayPass + "/user-passes", admin,
+                Map.of("userId", member, "expiresAt", now.plusSeconds(1800)))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("UNCLASSIFIED_PASS"))
+                .andExpect(jsonPath("$.conflictingUserPassIds[0]").value(legacyPass.toString()));
+    }
+
+    @Test
+    void unlimitedStaffCheckInUsesOneAuthorizationQuery() throws Exception {
+        gymStaff.save(new GymStaff(gymId, staff));
+        UUID pass = issueUserPass(createPass("Day pass", "DAY_PASS"));
+        var statistics = entityManagerFactory.unwrap(SessionFactory.class).getStatistics();
+        boolean previouslyEnabled = statistics.isStatisticsEnabled();
+        statistics.setStatisticsEnabled(true);
+        long before = statistics.getPrepareStatementCount();
+        try {
+            checkIn(gymId, pass, staff).andExpect(status().isCreated());
+            // Authorization, locked user pass, pass product, and the check-in insert.
+            assertThat(statistics.getPrepareStatementCount() - before).isEqualTo(4);
+        } finally {
+            statistics.setStatisticsEnabled(previouslyEnabled);
+        }
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "spring.datasource.url", matches = "jdbc:postgresql:.*")
+    void differentMembersCanUseTheSameProductWhileAnotherIssuanceIsUncommitted() throws Exception {
+        UUID plan = createPass("Monthly", "MEMBERSHIP");
+        UUID secondMember = UUID.randomUUID();
+        Instant expiresAt = Instant.now().plusSeconds(3600);
+        var firstIssued = new CountDownLatch(1);
+        var finishFirst = new CountDownLatch(1);
+        var transaction = new TransactionTemplate(transactionManager);
+
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var first = executor.submit(() -> transaction.executeWithoutResult(status -> {
+                passService.issueUserPass(admin, organizationId, plan, member, null, expiresAt);
+                firstIssued.countDown();
+                await(finishFirst);
+            }));
+            try {
+                assertThat(firstIssued.await(10, TimeUnit.SECONDS)).isTrue();
+                var second = executor.submit(() -> passService.issueUserPass(
+                        admin, organizationId, plan, secondMember, null, expiresAt));
+                assertThat(second.get(5, TimeUnit.SECONDS).getUserId()).isEqualTo(secondMember);
+                assertThat(first.isDone()).isFalse();
+                assertThatThrownBy(() -> transaction.executeWithoutResult(status -> {
+                    jdbc.execute("set local lock_timeout = '300ms'");
+                    passService.archivePass(admin, organizationId, plan);
+                })).rootCause().isInstanceOfSatisfying(SQLException.class,
+                        exception -> assertThat(exception.getSQLState()).isEqualTo("55P03"));
+            } finally {
+                finishFirst.countDown();
+            }
+            first.get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "spring.datasource.url", matches = "jdbc:postgresql:.*")
+    void issuanceWaitsForAnOlderTasksExclusiveOrganizationLock() throws Exception {
+        UUID plan = createPass("Day pass", "DAY_PASS");
+        var locked = new CountDownLatch(1);
+        var unlock = new CountDownLatch(1);
+        var transaction = new TransactionTemplate(transactionManager);
+
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            var olderTask = executor.submit(() -> transaction.executeWithoutResult(status -> {
+                organizations.findForUpdate(organizationId).orElseThrow();
+                locked.countDown();
+                await(unlock);
+            }));
+            try {
+                assertThat(locked.await(10, TimeUnit.SECONDS)).isTrue();
+                assertThatThrownBy(() -> transaction.executeWithoutResult(status -> {
+                    jdbc.execute("set local lock_timeout = '300ms'");
+                    passService.issueUserPass(admin, organizationId, plan, member, null, Instant.now().plusSeconds(3600));
+                })).rootCause().isInstanceOfSatisfying(SQLException.class,
+                        exception -> assertThat(exception.getSQLState()).isEqualTo("55P03"));
+            } finally {
+                unlock.countDown();
+            }
+            olderTask.get(10, TimeUnit.SECONDS);
+        }
+        issueUserPass(plan);
+        assertThat(passes.findAllByUserIdOrderByExpiresAtDesc(member)).hasSize(1);
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            if (!latch.await(15, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Timed out waiting to release the test transaction");
+            }
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(exception);
+        }
     }
 
     private Callable<Integer> issueWhenReady(CyclicBarrier start, UUID plan, Map<String, ?> request) {

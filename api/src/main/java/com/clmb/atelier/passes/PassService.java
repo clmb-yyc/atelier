@@ -1,8 +1,6 @@
 package com.clmb.atelier.passes;
 
 import com.clmb.atelier.administration.AdministrationAccess;
-import com.clmb.atelier.gyms.entities.Gym;
-import com.clmb.atelier.organizations.OrganizationRepository;
 import com.clmb.atelier.passes.dtos.PassRequest;
 import com.clmb.atelier.passes.entities.Pass;
 import com.clmb.atelier.passes.entities.UserPass;
@@ -22,14 +20,14 @@ public class PassService {
     private final PassRepository passes;
     private final UserPassRepository userPasses;
     private final AdministrationAccess access;
-    private final OrganizationRepository organizations;
+    private final PassIssuanceLock issuanceLock;
 
     public PassService(PassRepository passes, UserPassRepository userPasses, AdministrationAccess access,
-                             OrganizationRepository organizations) {
+                       PassIssuanceLock issuanceLock) {
         this.passes = passes;
         this.userPasses = userPasses;
         this.access = access;
-        this.organizations = organizations;
+        this.issuanceLock = issuanceLock;
     }
 
     @Transactional
@@ -93,15 +91,16 @@ public class PassService {
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public UserPass issueUserPassAtGym(UUID actorId, UUID gymId, UUID passId, UUID memberId,
                                      Instant startsAt, Instant expiresAt) {
-        Gym gym = access.requireGymStaffOrAdmin(actorId, gymId);
-        return issueUserPassInScope(actorId, gym.getOrganizationId(), gymId, passId, memberId, startsAt, expiresAt);
+        UUID organizationId = access.requireGymStaffOrAdmin(actorId, gymId);
+        return issueUserPassInScope(actorId, organizationId, gymId, passId, memberId, startsAt, expiresAt);
     }
 
     private UserPass issueUserPassInScope(UUID actorId, UUID organizationId, UUID gymId, UUID passId, UUID memberId,
                                          Instant startsAt, Instant expiresAt) {
-        // Issuance can conflict across different passes in the same organization.
-        organizations.findForUpdate(organizationId).orElseThrow();
-        Pass pass = lockPass(organizationId, passId);
+        issuanceLock.acquire(organizationId, memberId);
+        // Concurrent issuances may share this lock. Archiving takes an exclusive lock.
+        Pass pass = passes.findForIssuance(passId, organizationId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Pass not found"));
         if (gymId != null && pass.getGymId() != null && !pass.getGymId().equals(gymId)) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Pass not found at this gym");
         }
@@ -109,7 +108,8 @@ public class PassService {
         if (pass.getArchivedAt() != null || (pass.getValidUntil() != null && !pass.getValidUntil().isAfter(now))) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Pass is closed to new user passes");
         }
-        if (pass.getGymId() != null) {
+        // A scoped pass for this gym has already passed the activity check during authorization.
+        if (pass.getGymId() != null && gymId == null) {
             access.requireActiveGym(pass.getGymId());
         }
         Instant start = startsAt == null ? now : startsAt;
@@ -148,7 +148,7 @@ public class PassService {
         }
         List<UserPassRepository.OverlappingUserPass> overlaps =
                 userPasses.findUsableOverlaps(pass.getOrganizationId(), memberId, after, before,
-                        Pass.PassType.MEMBERSHIP);
+                        Pass.PassType.MEMBERSHIP, pass.getPassType() == Pass.PassType.MEMBERSHIP);
         List<UUID> memberships = overlaps.stream()
                 .filter(userPass -> userPass.getPassType() == Pass.PassType.MEMBERSHIP)
                 .map(UserPassRepository.OverlappingUserPass::getId).toList();

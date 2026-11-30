@@ -47,12 +47,16 @@ public class AdministrationAccess {
         return gym;
     }
 
-    public Gym requireGymStaffOrAdmin(UUID actorId, UUID gymId) {
-        Gym gym = requireActiveGym(gymId);
-        if (!isOrganizationAdmin(actorId, gym.getOrganizationId()) && !isGymStaff(actorId, gymId)) {
+    public UUID requireGymStaffOrAdmin(UUID actorId, UUID gymId) {
+        var access = gyms.findStaffOrAdminAccess(gymId, actorId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Gym not found"));
+        if (!access.getOrganizationActive()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Organization not found");
+        }
+        if (!access.getAllowed()) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Gym staff or organization admin access required");
         }
-        return gym;
+        return access.getOrganizationId();
     }
 
     public Gym requireGymStaff(UUID actorId, UUID gymId) {

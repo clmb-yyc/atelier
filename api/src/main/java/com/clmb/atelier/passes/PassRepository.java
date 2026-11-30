@@ -17,4 +17,8 @@ public interface PassRepository extends JpaRepository<Pass, UUID> {
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select pass from Pass pass where pass.id = :id and pass.organizationId = :organizationId")
     Optional<Pass> findForUpdate(@Param("id") UUID id, @Param("organizationId") UUID organizationId);
+
+    @Lock(LockModeType.PESSIMISTIC_READ)
+    @Query("select pass from Pass pass where pass.id = :id and pass.organizationId = :organizationId")
+    Optional<Pass> findForIssuance(@Param("id") UUID id, @Param("organizationId") UUID organizationId);
 }

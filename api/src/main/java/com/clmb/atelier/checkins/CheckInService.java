@@ -2,7 +2,6 @@ package com.clmb.atelier.checkins;
 
 import com.clmb.atelier.administration.AdministrationAccess;
 import com.clmb.atelier.checkins.entities.CheckIn;
-import com.clmb.atelier.gyms.entities.Gym;
 import com.clmb.atelier.passes.PassRepository;
 import com.clmb.atelier.passes.UserPassRepository;
 import com.clmb.atelier.passes.entities.Pass;
@@ -36,9 +35,9 @@ public class CheckInService {
         if (userPassId == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "userPassId is required");
         }
-        Gym gym = access.requireGymStaffOrAdmin(actorId, gymId);
+        UUID organizationId = access.requireGymStaffOrAdmin(actorId, gymId);
         // Hold the user pass lock across the visit count and insert so two requests cannot use the final visit.
-        UserPass userPass = userPasses.findInOrganizationForUpdate(userPassId, gym.getOrganizationId())
+        UserPass userPass = userPasses.findInOrganizationForUpdate(userPassId, organizationId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "User pass not found"));
         // Archival and issuance deadlines do not affect user passes already issued.
         Pass pass = passes.findById(userPass.getPassId()).orElseThrow();

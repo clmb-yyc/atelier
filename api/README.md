@@ -110,6 +110,20 @@ Thread and connection counts are point-in-time readings. Each timer reports the 
 ### Interpreting a load run
 
 - Compare snapshots with k6 and the ALB target health timeline. `GET /health` uses the same Tomcat workers as API traffic and makes no database calls. If busy workers approach their maximum and health responses slow down or stop, check whether Hikari has pending borrowers or long connection holds. A request waiting for a Tomcat worker can time out before MVC records a duration.
-- Check-in holds a user-pass row lock through the visit validation and insert. Visit-limited passes also count prior check-ins. Pass issuance takes an organization row lock, then a pass row lock, checks overlapping passes, and inserts the new pass in one transaction. Compare writes concentrated on the same pass or organization with writes spread across different ones.
-- Gym-scoped requests typically read the gym and organization and check role membership before accessing the requested data. These are candidates for reducing round trips if the SQL counts confirm they matter. Route listing already fetches wall and grade data in a single projection query. Pass issuance also queries overlap history, so compare statement timings as fixture data grows.
+- Check-in holds a user-pass row lock through visit validation and insert. Visit-limited passes also count prior check-ins. If check-in becomes slow, compare requests to the same user pass with requests distributed across different passes.
+- On PostgreSQL, pass issuance holds a transaction-scoped lock per organization and member through the overlap check and insert. It uses shared locks on the organization and pass product so other members can be issued the same product concurrently. The shared organization lock still coordinates with older task revisions that take an exclusive organization lock. Archiving a product still takes an exclusive product lock. H2 tests use the conservative organization-level lock.
+- Check-in, gym-scoped issuance, and route listing check the gym, organization, and caller's role in one query. Route listing fetches wall and grade data in a single projection query. Day and visit pass issuance checks overlap only against membership and legacy passes. Membership issuance still checks all eligible overlaps.
 - Compare the driver-side SQL timings from the Calgary task with PostgreSQL execution and lock-wait data from Neon in Oregon for the same workload. Client-side time above server-side execution can include network transit, driver overhead, and waits. A warmed `SELECT 1` over an existing connection from an already available Calgary diagnostic session can establish a baseline round trip. No Calgary-to-Oregon round-trip measurement is included in the local tests.
+
+### PostgreSQL index check
+
+Inspect the deployed definitions before creating the pass-access indexes in Neon.
+
+```sql
+SELECT tablename, indexname, indexdef
+FROM pg_indexes
+WHERE schemaname = current_schema()
+  AND tablename IN ('check_ins', 'user_passes');
+```
+
+The target indexes cover visit counts by `check_ins.user_pass_id` and member pass lookups by `user_passes(user_id, expires_at)`. Create an index only when it has no equivalent, and run each `CREATE INDEX CONCURRENTLY` statement separately outside a transaction. Hibernate validates the schema at startup, so indexes are created separately from the application.

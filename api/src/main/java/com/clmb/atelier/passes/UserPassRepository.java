@@ -32,6 +32,7 @@ public interface UserPassRepository extends JpaRepository<UserPass, UUID> {
             where userPass.passId = pass.id and pass.organizationId = :organizationId
                 and userPass.userId = :userId and userPass.revokedAt is null
                 and userPass.startsAt < :before and userPass.expiresAt > :after
+                and (:membershipRequested = true or pass.passType = :membershipType or pass.passType is null)
                 and (pass.passType = :membershipType or pass.visitLimit is null or pass.visitLimit >
                     (select count(checkIn) from CheckIn checkIn where checkIn.userPassId = userPass.id))
             order by userPass.id
@@ -39,7 +40,8 @@ public interface UserPassRepository extends JpaRepository<UserPass, UUID> {
     List<OverlappingUserPass> findUsableOverlaps(@Param("organizationId") UUID organizationId,
                                              @Param("userId") UUID userId,
                                              @Param("after") Instant after, @Param("before") Instant before,
-                                             @Param("membershipType") Pass.PassType membershipType);
+                                             @Param("membershipType") Pass.PassType membershipType,
+                                             @Param("membershipRequested") boolean membershipRequested);
 
     interface OverlappingUserPass {
         UUID getId();
